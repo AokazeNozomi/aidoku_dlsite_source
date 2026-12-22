@@ -1,6 +1,6 @@
 use super::http::{
-	PLAY_API, PLAY_BASE, PLAY_DL_API, body_preview, ensure_ok, play_authenticated_get,
-	play_post_json,
+	PLAY_API, PLAY_BASE, PLAY_DL_API, body_preview, play_authenticated_get, play_post_json,
+	send_authenticated, send_public_post,
 };
 use super::models::{DownloadToken, RawZipTree, ZipTree};
 use crate::models::{
@@ -16,10 +16,7 @@ use dlsite_common::debug_print;
 /// Fetch the list of purchased work IDs (sorted by sales date, newest first).
 pub fn get_sales() -> Result<Vec<SalesEntry>> {
 	let url = format!("{}/content/sales?last=0", PLAY_API);
-	let resp = play_authenticated_get(url.as_str())?.send()?;
-	let status = resp.status_code();
-	let data = resp.get_data()?;
-	ensure_ok("get_sales", status, &data)?;
+	let (status, data) = send_authenticated("get_sales", || play_authenticated_get(url.as_str()))?;
 	let entries: Vec<SalesEntry> = serde_json::from_slice(&data).map_err(|e| {
 		debug_print!(
 			"[dlsite-play] get_sales parse error: {} status={} {} bytes preview: {}",
@@ -58,11 +55,8 @@ pub fn get_works_chunked<F: FnMut(usize, &WorksResponse)>(
 	for (chunk_idx, chunk) in worknos.chunks(100).enumerate() {
 		let url = format!("{}/content/works", PLAY_API);
 		let body = serde_json::to_vec(chunk).map_err(|_| error!("Failed to serialize work IDs"))?;
-		let resp = play_post_json(url.as_str(), &body)?.send()?;
-		let status = resp.status_code();
-		let data = resp.get_data()?;
 		let op = format!("get_works chunk {}", chunk_idx);
-		ensure_ok(&op, status, &data)?;
+		let (status, data) = send_authenticated(&op, || play_post_json(url.as_str(), &body))?;
 		let parsed: WorksResponse = serde_json::from_slice(&data).map_err(|e| {
 			debug_print!(
 				"[dlsite-play] get_works parse error chunk={} {} status={} {} bytes preview: {}",
@@ -100,11 +94,8 @@ pub fn get_genres(ids: &[u32]) -> Result<Vec<GenreInfo>> {
 		let url = format!("{}/genres", PLAY_API);
 		let wrapper = serde_json::to_vec(&GenreRequest { genre_ids: chunk })
 			.map_err(|_| error!("Failed to serialize genre IDs"))?;
-		let resp = play_post_json(url.as_str(), &wrapper)?.send()?;
-		let status = resp.status_code();
-		let data = resp.get_data()?;
 		let op = format!("get_genres chunk {}", chunk_idx);
-		ensure_ok(&op, status, &data)?;
+		let (status, data) = send_public_post(&op, || play_post_json(url.as_str(), &wrapper))?;
 		let parsed: GenresResponse = serde_json::from_slice(&data).map_err(|e| {
 			debug_print!(
 				"[dlsite-play] get_genres parse error chunk={} {} status={} preview: {}",
@@ -134,10 +125,8 @@ struct GenreRequest<'a> {
 /// Get a download token for a specific work.
 pub fn download_token(workno: &str) -> Result<DownloadToken> {
 	let url = format!("{}/download/sign/cookie?workno={}", PLAY_DL_API, workno);
-	let resp = play_authenticated_get(url.as_str())?.send()?;
-	let status = resp.status_code();
-	let data = resp.get_data()?;
-	ensure_ok("download_token", status, &data)?;
+	let (status, data) =
+		send_authenticated("download_token", || play_authenticated_get(url.as_str()))?;
 	let token: DownloadToken = serde_json::from_slice(&data).map_err(|e| {
 		debug_print!(
 			"[dlsite-play] download_token parse error workno={} {} status={} preview: {}",
@@ -159,10 +148,8 @@ pub fn download_token(workno: &str) -> Result<DownloadToken> {
 /// Fetch the ziptree for a download token.
 pub fn fetch_ziptree(token: &DownloadToken) -> Result<ZipTree> {
 	let url = format!("{}ziptree.json", token.url);
-	let resp = play_authenticated_get(url.as_str())?.send()?;
-	let status = resp.status_code();
-	let data = resp.get_data()?;
-	ensure_ok("fetch_ziptree", status, &data)?;
+	let (status, data) =
+		send_authenticated("fetch_ziptree", || play_authenticated_get(url.as_str()))?;
 	let raw: RawZipTree = serde_json::from_slice(&data).map_err(|e| {
 		debug_print!(
 			"[dlsite-play] fetch_ziptree parse error {} status={} preview: {}",
@@ -184,10 +171,8 @@ pub fn fetch_ziptree(token: &DownloadToken) -> Result<ZipTree> {
 /// `GET /api/view_histories` → `[{workno, accessed_at}, ...]`
 pub fn get_view_histories() -> Result<Vec<ViewHistoryEntry>> {
 	let url = format!("{}/api/view_histories", PLAY_BASE);
-	let resp = play_authenticated_get(url.as_str())?.send()?;
-	let status = resp.status_code();
-	let data = resp.get_data()?;
-	ensure_ok("get_view_histories", status, &data)?;
+	let (status, data) =
+		send_authenticated("get_view_histories", || play_authenticated_get(url.as_str()))?;
 	let entries: Vec<ViewHistoryEntry> = serde_json::from_slice(&data).map_err(|e| {
 		debug_print!(
 			"[dlsite-play] get_view_histories parse error: {} status={} preview: {}",
@@ -209,10 +194,9 @@ pub fn get_view_histories() -> Result<Vec<ViewHistoryEntry>> {
 pub fn post_view_history(workno: &str) -> Result<()> {
 	let url = format!("{}/api/view_histories", PLAY_BASE);
 	let body = format!("{{\"workno\":\"{}\"}}", workno);
-	let resp = play_post_json(url.as_str(), body.as_bytes())?.send()?;
-	let status = resp.status_code();
-	let data = resp.get_data()?;
-	ensure_ok("post_view_history", status, &data)?;
+	send_authenticated("post_view_history", || {
+		play_post_json(url.as_str(), body.as_bytes())
+	})?;
 	Ok(())
 }
 

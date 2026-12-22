@@ -135,15 +135,23 @@ pub fn is_debug_logging_enabled() -> bool {
 // Login / web cookies
 // ---------------------------------------------------------------------------
 
+const LOGIN_KEY: &str = "login";
 const LOGGED_IN_KEY: &str = "logged_in";
 const WEB_COOKIES_KEY: &str = "web_cookies";
 
 pub fn is_logged_in() -> bool {
-	defaults_get::<bool>(LOGGED_IN_KEY).unwrap_or(false)
+	let aidoku_logged_in = defaults_get::<String>(LOGIN_KEY).is_some_and(|s| !s.is_empty());
+	aidoku_logged_in && defaults_get::<bool>(LOGGED_IN_KEY).unwrap_or(false)
 }
 
 pub fn set_logged_in(value: bool) {
 	defaults_set(LOGGED_IN_KEY, DefaultValue::Bool(value));
+	if value {
+		defaults_set(LOGIN_KEY, DefaultValue::String(String::from("logged_in")));
+	} else {
+		defaults_set(LOGIN_KEY, DefaultValue::String(String::new()));
+		defaults_set(LOGIN_KEY, DefaultValue::Null);
+	}
 }
 
 /// Full `Cookie` header value populated from web login.
@@ -159,6 +167,7 @@ pub fn get_web_cookies() -> Option<String> {
 }
 
 pub fn clear_web_cookies() {
+	defaults_set(WEB_COOKIES_KEY, DefaultValue::String(String::new()));
 	defaults_set(WEB_COOKIES_KEY, DefaultValue::Null);
 }
 

@@ -103,6 +103,148 @@ pub use dlsite_common::settings::{
 	clear_web_cookies, get_web_cookies, is_logged_in, set_logged_in, set_web_cookies,
 };
 
+const XSRF_TOKEN_KEY: &str = "xsrf_token";
+const CURRENT_PLAY_SESSION_KEY: &str = "current_play_session";
+const REJECTED_PLAY_SESSIONS_KEY: &str = "rejected_play_sessions";
+const MAX_REJECTED_PLAY_SESSIONS: usize = 8;
+
+/// Clear a string defaults key cleanly on both iOS (`Null` removes the key)
+/// and runtimes where `DefaultValue::Null` is ignored (empty string acts as absent).
+fn clear_string_default(key: &str) {
+	defaults_set(key, DefaultValue::String(String::new()));
+	defaults_set(key, DefaultValue::Null);
+}
+
+fn clear_string_array_default(key: &str) {
+	defaults_set(key, DefaultValue::StringArray(Vec::new()));
+	defaults_set(key, DefaultValue::Null);
+}
+
+/// Store the latest URL-decoded `XSRF-TOKEN` value for `X-XSRF-TOKEN` headers.
+pub fn set_xsrf_token(token: &str) {
+	if token.is_empty() {
+		clear_xsrf_token();
+	} else {
+		defaults_set(XSRF_TOKEN_KEY, DefaultValue::String(String::from(token)));
+	}
+}
+
+pub fn get_xsrf_token() -> Option<String> {
+	defaults_get::<String>(XSRF_TOKEN_KEY).filter(|s| !s.is_empty())
+}
+
+pub fn clear_xsrf_token() {
+	clear_string_default(XSRF_TOKEN_KEY);
+}
+
+/// Track the currently active `play_session` value so it can be rejected if it
+/// later expires or the user logs out while WKWebsiteDataStore still holds it.
+pub fn set_current_play_session(session: &str) {
+	if session.is_empty() {
+		clear_current_play_session();
+	} else {
+		defaults_set(
+			CURRENT_PLAY_SESSION_KEY,
+			DefaultValue::String(String::from(session)),
+		);
+	}
+}
+
+pub fn get_current_play_session() -> Option<String> {
+	defaults_get::<String>(CURRENT_PLAY_SESSION_KEY).filter(|s| !s.is_empty())
+}
+
+pub fn clear_current_play_session() {
+	clear_string_default(CURRENT_PLAY_SESSION_KEY);
+}
+
+pub fn get_rejected_play_sessions() -> Vec<String> {
+	defaults_get::<Vec<String>>(REJECTED_PLAY_SESSIONS_KEY)
+		.unwrap_or_default()
+		.into_iter()
+		.filter(|s| !s.is_empty())
+		.collect()
+}
+
+pub fn add_rejected_play_session(session: &str) {
+	let trimmed = session.trim();
+	if trimmed.is_empty() || trimmed.starts_with("eyJ") {
+		return;
+	}
+	let mut sessions = get_rejected_play_sessions();
+	if sessions.iter().any(|s| s == trimmed) {
+		return;
+	}
+	sessions.push(String::from(trimmed));
+	if sessions.len() > MAX_REJECTED_PLAY_SESSIONS {
+		let excess = sessions.len() - MAX_REJECTED_PLAY_SESSIONS;
+		sessions.drain(..excess);
+	}
+	defaults_set(
+		REJECTED_PLAY_SESSIONS_KEY,
+		DefaultValue::StringArray(sessions),
+	);
+}
+
+pub fn is_rejected_play_session(session: &str) -> bool {
+	let trimmed = session.trim();
+	if trimmed.is_empty() {
+		return true;
+	}
+	get_rejected_play_sessions().iter().any(|s| s == trimmed)
+}
+
+pub fn clear_rejected_play_sessions() {
+	clear_string_array_default(REJECTED_PLAY_SESSIONS_KEY);
+}
+
+/// Extract a raw cookie value by name from a `;`-delimited `Cookie` header.
+pub fn cookie_value_from_header(cookie_header: &str, target_name: &str) -> Option<String> {
+	for part in cookie_header.split(';') {
+		let Some((name, value)) = part.trim().split_once('=') else {
+			continue;
+		};
+		if name.trim().eq_ignore_ascii_case(target_name) {
+			let v = value.trim();
+			if !v.is_empty() {
+				return Some(String::from(v));
+			}
+		}
+	}
+	None
+}
+
+/// Record any currently known `play_session` (from rotated `Set-Cookie` state
+/// and/or the saved WebView cookie snapshot) so reopening WebView login will
+/// not immediately accept the stale cookie lingering in `WKWebsiteDataStore`.
+pub fn record_active_play_sessions_as_rejected() {
+	if let Some(ps) = get_current_play_session() {
+		add_rejected_play_session(&ps);
+	}
+	if let Some(cookies) = get_web_cookies()
+		&& let Some(ps) = cookie_value_from_header(&cookies, "play_session")
+	{
+		add_rejected_play_session(&ps);
+	}
+}
+
+/// Clear all authentication state and purchase caches.
+pub fn clear_auth_state() {
+	set_logged_in(false);
+	clear_web_cookies();
+	clear_xsrf_token();
+	clear_current_play_session();
+	clear_cached_worknos();
+	clear_cached_page();
+}
+
+/// Handle logout or unrecoverable session expiry: remember the stale
+/// `play_session` before wiping auth state and caches.
+pub fn handle_logout() {
+	record_active_play_sessions_as_rejected();
+	clear_auth_state();
+}
+
 /// Store the full list of purchased work IDs for pagination.
 pub fn set_cached_worknos(worknos: &[String]) {
 	let joined: String = worknos.join(",");
@@ -118,9 +260,9 @@ pub fn get_cached_worknos() -> Vec<String> {
 }
 
 pub fn clear_cached_worknos() {
-	defaults_set(CACHED_WORKNOS_KEY, DefaultValue::Null);
-	defaults_set(CACHED_SALES_DATES_KEY, DefaultValue::Null);
-	defaults_set(SALES_FETCHED_AT_KEY, DefaultValue::Null);
+	clear_string_default(CACHED_WORKNOS_KEY);
+	clear_string_default(CACHED_SALES_DATES_KEY);
+	clear_string_default(SALES_FETCHED_AT_KEY);
 	clear_cached_series_maps();
 }
 
@@ -164,7 +306,7 @@ pub fn set_sales_fetched_at(ts: i64) {
 }
 
 pub fn clear_cached_page() {
-	defaults_set("cached_page", DefaultValue::Null);
+	clear_string_default("cached_page");
 }
 
 const CACHED_GENRES_KEY: &str = "cached_genres";
@@ -228,9 +370,9 @@ pub fn clear_cached_series_maps() {
 		.map(|s| s.split(',').map(|w| w.into()).collect())
 		.unwrap_or_default();
 	for tid in &title_ids {
-		defaults_set(&series_map_key(tid), DefaultValue::Null);
+		clear_string_default(&series_map_key(tid));
 	}
-	defaults_set(SERIES_TITLE_IDS_KEY, DefaultValue::Null);
+	clear_string_default(SERIES_TITLE_IDS_KEY);
 }
 
 // ---------------------------------------------------------------------------
