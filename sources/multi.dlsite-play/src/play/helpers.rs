@@ -91,6 +91,37 @@ pub fn mt_tiles(seed: u32, length: usize) -> Vec<usize> {
 // Image descrambling
 // ---------------------------------------------------------------------------
 
+const CRYPT_TILE_SIZE: i32 = 128;
+const MAX_CRYPT_TILES: usize = 65_536;
+
+/// Compute `(tiles_w, tiles_h, pad_w, pad_h, tile_count)` with checked integer
+/// arithmetic so malicious `ziptree.json` dimensions cannot overflow or allocate
+/// unbounded tile buffers.
+fn checked_crypt_tile_dims(width: i32, height: i32) -> Result<(i32, i32, i32, i32, usize)> {
+	if width <= 0 || height <= 0 {
+		bail!("Invalid crypt image dimensions {}x{}", width, height);
+	}
+	let tiles_w = width
+		.checked_add(CRYPT_TILE_SIZE - 1)
+		.ok_or_else(|| error!("Crypt image width overflow: {}", width))?
+		/ CRYPT_TILE_SIZE;
+	let tiles_h = height
+		.checked_add(CRYPT_TILE_SIZE - 1)
+		.ok_or_else(|| error!("Crypt image height overflow: {}", height))?
+		/ CRYPT_TILE_SIZE;
+	let pad_w = tiles_w
+		.checked_mul(CRYPT_TILE_SIZE)
+		.ok_or_else(|| error!("Crypt image padded width overflow: {}", width))?;
+	let pad_h = tiles_h
+		.checked_mul(CRYPT_TILE_SIZE)
+		.ok_or_else(|| error!("Crypt image padded height overflow: {}", height))?;
+	let tile_count = (tiles_w as usize)
+		.checked_mul(tiles_h as usize)
+		.filter(|&n| n > 0 && n <= MAX_CRYPT_TILES)
+		.ok_or_else(|| error!("Crypt image tile count out of bounds: {}x{}", tiles_w, tiles_h))?;
+	Ok((tiles_w, tiles_h, pad_w, pad_h, tile_count))
+}
+
 /// Validate that a downloaded crypt image is complete before descrambling.
 pub fn validate_crypt_image(
 	response: &aidoku::ImageResponse,
@@ -128,9 +159,7 @@ pub fn validate_crypt_image(
 	}
 	// Crypt images are split into 128px tiles, so the encoded image is padded
 	// out to the next whole multiple of the tile size in each dimension.
-	const TILE: i32 = 128;
-	let pad_w = ((width + TILE - 1) / TILE) * TILE;
-	let pad_h = ((height + TILE - 1) / TILE) * TILE;
+	let (_, _, pad_w, pad_h, _) = checked_crypt_tile_dims(width, height)?;
 	if img_w != pad_w || img_h != pad_h {
 		debug_print!(
 			"[dlsite-play] crypt image dimension mismatch for {}: got {}x{}, expected {}x{} (padded from {}x{})",
@@ -200,13 +229,16 @@ pub fn refresh_optimized_url(ctx: &aidoku::PageContext) -> Result<String> {
 		.filter(|s| !s.is_empty())
 		.ok_or_else(|| error!("Missing optimized_name for crypt page URL refresh"))?;
 	let token = super::api::download_token(workno)?;
-	Ok(super::api::optimized_url(&token, opt_name))
+	super::api::optimized_url(&token, opt_name)
 }
 
 /// Download a crypt page image and wrap it as an [ImageResponse] for validation.
 pub fn fetch_crypt_image(url: &str) -> Result<aidoku::ImageResponse> {
 	use aidoku::{HashMap, ImageRequest, ImageResponse};
 
+	if !crate::settings::is_logged_in() {
+		bail!("Not logged in. Log in from the source settings to access DLsite Play.");
+	}
 	let resp = super::http::play_image_get(url)?
 		.send()
 		.map_err(|_| error!("Crypt image fetch failed for {}", url))?;
@@ -251,6 +283,10 @@ pub fn process_crypt_image(
 	height: i32,
 ) -> Result<ImageRef> {
 	const MAX_ATTEMPTS: u32 = 3;
+
+	if !crate::settings::is_logged_in() {
+		bail!("Not logged in. Log in from the source settings to access DLsite Play.");
+	}
 
 	let opt_name = ctx.get("optimized_name").cloned().unwrap_or_default();
 	let mut url = initial
@@ -310,17 +346,12 @@ pub fn descramble_image(
 	width: i32,
 	height: i32,
 ) -> Result<ImageRef> {
-	const TILE_W: i32 = 128;
+	let (tiles_w, _, pad_w, pad_h, tile_count) = checked_crypt_tile_dims(width, height)?;
 
-	let tiles_w = (width + TILE_W - 1) / TILE_W;
-	let tiles_h = (height + TILE_W - 1) / TILE_W;
-	let tile_count = (tiles_w * tiles_h) as usize;
-
-	let seed_str = if optimized_name.len() >= 12 {
-		&optimized_name[5..12]
-	} else {
-		bail!("optimized_name too short for seed extraction");
-	};
+	let seed_str = optimized_name
+		.get(5..12)
+		.filter(|s| s.is_ascii())
+		.ok_or_else(|| error!("optimized_name invalid or too short for seed extraction"))?;
 	let seed = u32::from_str_radix(seed_str, 16)
 		.map_err(|_| error!("Invalid hex seed in optimized_name: {}", seed_str))?;
 
@@ -336,8 +367,6 @@ pub fn descramble_image(
 
 	// The scrambled image is padded out to whole 128px tiles, so its decoded
 	// dimensions are the logical size rounded up to the next tile boundary.
-	let pad_w = tiles_w * TILE_W;
-	let pad_h = tiles_h * TILE_W;
 	let img_w = image.width();
 	let img_h = image.height();
 	if img_w as i32 != pad_w || img_h as i32 != pad_h {
@@ -353,14 +382,24 @@ pub fn descramble_image(
 	let mut canvas = Canvas::new(img_w, img_h);
 
 	for (i, &src_idx) in shuffle.iter().enumerate() {
-		let src_x = (src_idx % tiles_w as usize) as f32 * TILE_W as f32;
-		let src_y = (src_idx / tiles_w as usize) as f32 * TILE_W as f32;
+		let src_x = (src_idx % tiles_w as usize) as f32 * CRYPT_TILE_SIZE as f32;
+		let src_y = (src_idx / tiles_w as usize) as f32 * CRYPT_TILE_SIZE as f32;
 
-		let dst_x = (i % tiles_w as usize) as f32 * TILE_W as f32;
-		let dst_y = (i / tiles_w as usize) as f32 * TILE_W as f32;
+		let dst_x = (i % tiles_w as usize) as f32 * CRYPT_TILE_SIZE as f32;
+		let dst_y = (i / tiles_w as usize) as f32 * CRYPT_TILE_SIZE as f32;
 
-		let src_rect = Rect::new(src_x, src_y, TILE_W as f32, TILE_W as f32);
-		let dst_rect = Rect::new(dst_x, dst_y, TILE_W as f32, TILE_W as f32);
+		let src_rect = Rect::new(
+			src_x,
+			src_y,
+			CRYPT_TILE_SIZE as f32,
+			CRYPT_TILE_SIZE as f32,
+		);
+		let dst_rect = Rect::new(
+			dst_x,
+			dst_y,
+			CRYPT_TILE_SIZE as f32,
+			CRYPT_TILE_SIZE as f32,
+		);
 
 		canvas.copy_image(image, src_rect, dst_rect);
 	}
@@ -637,6 +676,24 @@ mod tests {
 	fn descramble_image_rejects_dimension_mismatch() {
 		let image = ImageRef::new(PNG_1X1);
 		assert!(descramble_image(&image, "abcde1234567.webp", 128, 128).is_err());
+	}
+
+	#[aidoku_test]
+	fn descramble_and_validate_handle_multibyte_utf8_and_overflow_dims() {
+		let image = ImageRef::new(PNG_1X1);
+		// Multi-byte UTF-8 where byte offsets 5..12 land inside characters must return Err, not panic.
+		assert!(descramble_image(&image, "日本語テスト画像.webp", 128, 128).is_err());
+		// Overflowing dimensions must return Err, not panic or wrap.
+		assert!(descramble_image(&image, "abcde1234567.webp", i32::MAX, 128).is_err());
+		assert!(checked_crypt_tile_dims(0, 128).is_err());
+		assert!(checked_crypt_tile_dims(-1, 128).is_err());
+		assert!(checked_crypt_tile_dims(i32::MAX, 128).is_err());
+	}
+
+	#[aidoku_test]
+	fn fetch_crypt_image_fails_closed_when_logged_out() {
+		crate::settings::clear_auth_state();
+		assert!(fetch_crypt_image("https://play.dl.dlsite.com/dl/optimized/a.webp").is_err());
 	}
 
 	#[aidoku_test]

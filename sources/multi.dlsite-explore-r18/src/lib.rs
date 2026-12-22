@@ -1,10 +1,10 @@
 #![no_std]
 
 use aidoku::{
-	alloc::{format, String, Vec},
+	alloc::{String, Vec},
 	prelude::*,
 	register_source, FilterValue, HashMap, Home, HomeLayout, Listing, ListingProvider,
-	Manga, MangaPageResult, Page, Result, Source, WebLoginHandler,
+	Manga, MangaPageResult, NotificationHandler, Page, Result, Source, WebLoginHandler,
 };
 
 use dlsite_common::{explore, filters, home, settings};
@@ -60,6 +60,9 @@ impl Source for DlsiteExploreR18 {
 		needs_details: bool,
 		_needs_chapters: bool,
 	) -> Result<Manga> {
+		if settings::get_web_cookies().is_some() {
+			settings::clear_web_cookies();
+		}
 		if needs_details {
 			let (site_slug, product_id) = explore::split_key(&manga.key, SITE_SLUGS[0]);
 			let locale = settings::get_preferred_language().locale_code();
@@ -131,27 +134,29 @@ impl WebLoginHandler for DlsiteExploreR18 {
 			bail!("Invalid login key: `{key}`");
 		}
 
-		let mut keys: Vec<&str> = cookies.keys().map(|s| s.as_str()).collect();
-		keys.sort();
-		let mut cookie_pairs: Vec<String> = Vec::new();
-		for name in &keys {
-			if let Some(value) = cookies.get(*name) {
-				cookie_pairs.push(format!("{}={}", name, value));
-			}
-		}
-
-		let has_session = !cookie_pairs.is_empty();
+		let has_session = !cookies.is_empty();
 		settings::set_logged_in(has_session);
-
-		if has_session {
-			let cookie_header = cookie_pairs.join("; ");
-			settings::set_web_cookies(&cookie_header);
-		} else {
-			settings::clear_web_cookies();
-		}
+		// Aidoku injects domain-scoped cookies from HTTPCookieStorage.shared;
+		// never persist raw login.dlsite.com cookies in UserDefaults.
+		settings::clear_web_cookies();
 
 		Ok(has_session)
 	}
 }
 
-register_source!(DlsiteExploreR18, ListingProvider, Home, WebLoginHandler);
+impl NotificationHandler for DlsiteExploreR18 {
+	fn handle_notification(&self, notification: String) {
+		if notification == "login" && !settings::is_logged_in() {
+			settings::set_logged_in(false);
+			settings::clear_web_cookies();
+		}
+	}
+}
+
+register_source!(
+	DlsiteExploreR18,
+	ListingProvider,
+	Home,
+	WebLoginHandler,
+	NotificationHandler
+);

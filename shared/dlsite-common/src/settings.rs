@@ -147,8 +147,10 @@ pub fn is_logged_in() -> bool {
 pub fn set_logged_in(value: bool) {
 	defaults_set(LOGGED_IN_KEY, DefaultValue::Bool(value));
 	if value {
-		defaults_set(LOGIN_KEY, DefaultValue::String(String::from("logged_in")));
-	} else {
+		if defaults_get::<String>(LOGIN_KEY).as_deref() != Some("logged_in") {
+			defaults_set(LOGIN_KEY, DefaultValue::String(String::from("logged_in")));
+		}
+	} else if defaults_get::<String>(LOGIN_KEY).is_some_and(|s| !s.is_empty()) {
 		defaults_set(LOGIN_KEY, DefaultValue::String(String::new()));
 		defaults_set(LOGIN_KEY, DefaultValue::Null);
 	}
@@ -180,6 +182,12 @@ const CACHED_LOCALE_KEY: &str = "cached_locale";
 /// Only fires when the preferred language changes (or on first run).
 pub fn sync_locale_cookie(site_slug: &str) {
 	use aidoku::imports::net::Request;
+
+	// Scrub any legacy v3 plaintext web_cookies on Explore sources before the
+	// cached-locale early return. (`dlsite-play` does not call this helper.)
+	if get_web_cookies().is_some() {
+		clear_web_cookies();
+	}
 
 	let locale = get_preferred_language().locale_cookie_code();
 	let cached = defaults_get::<String>(CACHED_LOCALE_KEY);
