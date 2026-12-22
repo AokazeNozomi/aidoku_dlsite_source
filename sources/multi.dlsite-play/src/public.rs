@@ -18,6 +18,8 @@ pub struct LanguageResult {
 
 /// Fetch language editions from the public DLsite product API.
 pub fn get_language_editions(workno: &str) -> Result<LanguageResult> {
+	dlsite_common::api::validate_site_slug(crate::DLSITE_SITE_SLUG)?;
+	dlsite_common::api::validate_workno(workno)?;
 	let url = format!(
 		"https://www.dlsite.com/{}/api/=/product.json?workno={}",
 		crate::DLSITE_SITE_SLUG,

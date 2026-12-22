@@ -124,15 +124,16 @@ fn get_request(url: &str) -> Result<Vec<u8>> {
 }
 
 fn get_html_request(url: &str) -> Result<Vec<u8>> {
-	let mut req = Request::get(url)?;
-	req = req
+	// Scrub any legacy plaintext web_cookies persisted by earlier versions;
+	// Aidoku's runtime injects properly domain/path-scoped cookies from
+	// HTTPCookieStorage.shared automatically.
+	if settings::get_web_cookies().is_some() {
+		settings::clear_web_cookies();
+	}
+
+	let req = Request::get(url)?
 		.header("Accept", "text/html")
 		.header("User-Agent", USER_AGENT);
-
-	// Attach cookies if available (for personalized recommendations)
-	if let Some(cookies) = settings::get_web_cookies() {
-		req = req.header("Cookie", &cookies);
-	}
 
 	let resp = req.send()?;
 	let status = resp.status_code();

@@ -1,10 +1,10 @@
 #![no_std]
 
 use aidoku::{
-	alloc::{format, String, Vec},
+	alloc::{String, Vec},
 	prelude::*,
 	register_source, FilterValue, HashMap, Home, HomeLayout, Listing, ListingProvider,
-	Manga, MangaPageResult, Page, Result, Source, WebLoginHandler,
+	Manga, MangaPageResult, NotificationHandler, Page, Result, Source, WebLoginHandler,
 };
 
 use dlsite_common::{explore, filters, home, settings};
@@ -60,6 +60,9 @@ impl Source for DlsiteExplore {
 		needs_details: bool,
 		_needs_chapters: bool,
 	) -> Result<Manga> {
+		if settings::get_web_cookies().is_some() {
+			settings::clear_web_cookies();
+		}
 		if needs_details {
 			let (site_slug, product_id) = explore::split_key(&manga.key, SITE_SLUGS[0]);
 			let locale = settings::get_preferred_language().locale_code();
@@ -131,30 +134,32 @@ impl WebLoginHandler for DlsiteExplore {
 			bail!("Invalid login key: `{key}`");
 		}
 
-		let mut keys: Vec<&str> = cookies.keys().map(|s| s.as_str()).collect();
-		keys.sort();
-		let mut cookie_pairs: Vec<String> = Vec::new();
-		for name in &keys {
-			if let Some(value) = cookies.get(*name) {
-				cookie_pairs.push(format!("{}={}", name, value));
-			}
-		}
-
-		let has_session = !cookie_pairs.is_empty();
+		let has_session = !cookies.is_empty();
 		settings::set_logged_in(has_session);
-
-		if has_session {
-			let cookie_header = cookie_pairs.join("; ");
-			settings::set_web_cookies(&cookie_header);
-		} else {
-			settings::clear_web_cookies();
-		}
+		// Aidoku injects domain-scoped cookies from HTTPCookieStorage.shared;
+		// never persist raw login.dlsite.com cookies in UserDefaults.
+		settings::clear_web_cookies();
 
 		Ok(has_session)
 	}
 }
 
-register_source!(DlsiteExplore, ListingProvider, Home, WebLoginHandler);
+impl NotificationHandler for DlsiteExplore {
+	fn handle_notification(&self, notification: String) {
+		if notification == "login" && !settings::is_logged_in() {
+			settings::set_logged_in(false);
+			settings::clear_web_cookies();
+		}
+	}
+}
+
+register_source!(
+	DlsiteExplore,
+	ListingProvider,
+	Home,
+	WebLoginHandler,
+	NotificationHandler
+);
 
 #[cfg(test)]
 mod tests {
@@ -197,6 +202,21 @@ mod tests {
 			url,
 			"https://img.dlsite.jp/resize/images2/work/doujin/RJ01000000/RJ01000000_img_main_240x240.jpg"
 		);
+	}
+
+	#[aidoku_test]
+	fn cover_url_rejects_overflow_negative_and_punctuation() {
+		// u64::MAX overflows checked_add(999) and returns None cleanly.
+		assert_eq!(cover_url_from_id("RJ18446744073709551615"), None);
+		// i64::MAX succeeds without panicking or wrapping negative.
+		assert_eq!(
+			cover_url_from_id("RJ9223372036854775807").as_deref(),
+			Some("https://img.dlsite.jp/resize/images2/work/doujin/RJ9223372036854776000/RJ9223372036854775807_img_main_240x240.jpg")
+		);
+		assert_eq!(cover_url_from_id("RJ-1000"), None);
+		assert_eq!(cover_url_from_id("..1000"), None);
+		assert_eq!(cover_url_from_id("/?1000"), None);
+		assert_eq!(cover_url_from_id("RJ"), None);
 	}
 
 	#[aidoku_test]
@@ -310,5 +330,45 @@ mod tests {
 		});
 		assert!(url.contains("/genre%5B0%5D/509"));
 		assert!(url.contains("/genre%5B1%5D/66"));
+	}
+
+	#[aidoku_test]
+	fn build_search_url_encodes_keyword_and_rejects_bad_slug() {
+		let url = build_search_url(&ExploreSearchParams {
+			keyword: Some("foo/age_category[0]/adult?x=1#frag"),
+			..ExploreSearchParams::new("../evil", 1, ExploreSort::Newest)
+		});
+		assert!(url.starts_with("https://www.dlsite.com/home/fsr/ajax/=/"));
+		assert!(!url.contains("/age_category[0]/adult"));
+		assert!(url.contains("/keyword/foo%2Fage_category%5B0%5D%2Fadult%3Fx%3D1%23frag/"));
+	}
+
+	#[aidoku_test]
+	fn logout_notification_clears_explore_cookies() {
+		use super::{DlsiteExplore, NotificationHandler, Source, WebLoginHandler};
+		use aidoku::{
+			HashMap,
+			alloc::String,
+			imports::defaults::{DefaultValue, defaults_set},
+		};
+		use dlsite_common::settings;
+
+		let source = DlsiteExplore::new();
+		let mut cookies = HashMap::new();
+		cookies.insert("sid".into(), "secret123".into());
+		assert!(source.handle_web_login("login".into(), cookies).unwrap());
+		assert!(settings::is_logged_in());
+		// Raw login cookies must never be persisted to UserDefaults.
+		assert_eq!(settings::get_web_cookies(), None);
+
+		// Simulate legacy cookies + Aidoku logout deleting `"login"` key.
+		settings::set_web_cookies("sid=legacy");
+		defaults_set("login", DefaultValue::String(String::new()));
+		defaults_set("login", DefaultValue::Null);
+		assert!(!settings::is_logged_in());
+
+		source.handle_notification("login".into());
+		assert!(!settings::is_logged_in());
+		assert_eq!(settings::get_web_cookies(), None);
 	}
 }

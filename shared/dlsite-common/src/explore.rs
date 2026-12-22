@@ -172,8 +172,32 @@ struct SearchPageInfo {
 }
 
 /// Build a `/fsr/ajax/=/` search URL from the given parameters.
+/// Percent-encode a single FSR path segment so `/` or query/fragment/control
+/// characters in user input cannot inject extra DLsite FSR filter segments.
+fn percent_encode_path_segment(input: &str) -> String {
+	const HEX: &[u8; 16] = b"0123456789ABCDEF";
+	let mut out = String::with_capacity(input.len());
+	for &b in input.as_bytes() {
+		match b {
+			b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+				out.push(b as char);
+			}
+			_ => {
+				out.push('%');
+				out.push(HEX[(b >> 4) as usize] as char);
+				out.push(HEX[(b & 0x0f) as usize] as char);
+			}
+		}
+	}
+	out
+}
+
 pub fn build_search_url(params: &ExploreSearchParams<'_>) -> String {
-	let base = format!("https://www.dlsite.com/{}", params.site_slug);
+	let site_slug = match params.site_slug {
+		"home" | "soft" | "maniax" | "pro" | "books" | "girls" | "bl" => params.site_slug,
+		_ => "home",
+	};
+	let base = format!("https://www.dlsite.com/{}", site_slug);
 	let mut path = String::from("/fsr/ajax/=/language/jp");
 
 	// Language options — uses options[N] indexed array params
@@ -198,8 +222,12 @@ pub fn build_search_url(params: &ExploreSearchParams<'_>) -> String {
 	}
 
 	// Work types — use indexed array params
-	for (i, wt) in params.work_types.iter().enumerate() {
-		path.push_str(&format!("/work_type%5B{}%5D/{}", i, wt));
+	let mut wt_idx = 0usize;
+	for wt in params.work_types {
+		if !wt.is_empty() && wt.bytes().all(|b| b.is_ascii_alphanumeric()) {
+			path.push_str(&format!("/work_type%5B{}%5D/{}", wt_idx, wt));
+			wt_idx += 1;
+		}
 	}
 
 	// Genres — use indexed array params
@@ -207,11 +235,12 @@ pub fn build_search_url(params: &ExploreSearchParams<'_>) -> String {
 		path.push_str(&format!("/genre%5B{}%5D/{}", i, gid));
 	}
 
-	// Keyword
+	// Keyword — percent-encode to prevent FSR path-segment injection
 	if let Some(kw) = params.keyword
-		&& !kw.is_empty() {
-			path.push_str(&format!("/keyword/{}", kw));
-		}
+		&& !kw.is_empty()
+	{
+		path.push_str(&format!("/keyword/{}", percent_encode_path_segment(kw)));
+	}
 
 	// Sort order
 	path.push_str(&format!("/order%5B0%5D/{}", params.sort.order_param()));
@@ -242,6 +271,18 @@ pub fn split_key<'a>(key: &'a str, default_slug: &'a str) -> (&'a str, &'a str) 
 /// - category: doujin (RJ), professional (VJ), books (BJ)
 /// - bucket: product ID rounded up to nearest 1000
 pub fn cover_url_from_id(workno: &str) -> Option<String> {
+	crate::api::validate_workno(workno).ok()?;
+	if workno.len() < 3 {
+		return None;
+	}
+	let prefix = &workno[..2];
+	let digits = &workno[2..];
+	if !prefix.bytes().all(|b| b.is_ascii_alphabetic())
+		|| !digits.bytes().all(|b| b.is_ascii_digit())
+	{
+		return None;
+	}
+
 	let category = if workno.starts_with("RJ") {
 		"doujin"
 	} else if workno.starts_with("VJ") {
@@ -252,12 +293,10 @@ pub fn cover_url_from_id(workno: &str) -> Option<String> {
 		"doujin"
 	};
 
-	// Extract numeric part and compute bucket (round up to nearest 1000)
-	let prefix = &workno[..2];
-	let digits = &workno[2..];
+	// Extract numeric part and compute bucket (round up to nearest 1000) with checked arithmetic.
 	let width = digits.len();
-	let num: i64 = digits.parse().ok()?;
-	let bucket_num = ((num + 999) / 1000) * 1000;
+	let num: u64 = digits.parse().ok()?;
+	let bucket_num = num.checked_add(999)?.checked_div(1000)?.checked_mul(1000)?;
 	let bucket = format!("{}{:0>width$}", prefix, bucket_num, width = width);
 
 	Some(format!(

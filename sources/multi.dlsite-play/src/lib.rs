@@ -126,6 +126,9 @@ impl Source for DlsitePlay {
 		needs_details: bool,
 		needs_chapters: bool,
 	) -> Result<Manga> {
+		if !settings::is_logged_in() {
+			settings::scrub_legacy_state_if_logged_out();
+		}
 		let is_series = manga.key.starts_with("series:");
 
 		if is_series {
@@ -138,6 +141,10 @@ impl Source for DlsitePlay {
 	}
 
 	fn get_page_list(&self, manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
+		if !settings::is_logged_in() {
+			settings::scrub_legacy_state_if_logged_out();
+			bail!("Not logged in. Log in from the source settings to read purchased works.");
+		}
 		// For series chapters, the key is "{workno}:{internal_key}".
 		// For non-series chapters, the key is just the internal key and
 		// the workno comes from manga.key.
@@ -173,9 +180,9 @@ impl Source for DlsitePlay {
 				});
 			}
 
-		result.extend(pages.into_iter().map(|(_path, pf)| {
+		for (_path, pf) in pages {
 			let opt_name = pf.optimized_name().unwrap_or_default().to_string();
-			let url = play::optimized_url(&token, &opt_name);
+			let url = play::optimized_url(&token, &opt_name)?;
 
 			let mut context = PageContext::new();
 			context.insert("optimized_name".into(), opt_name);
@@ -192,11 +199,11 @@ impl Source for DlsitePlay {
 				}
 			}
 
-			Page {
+			result.push(Page {
 				content: PageContent::url_context(url, context),
 				..Default::default()
-			}
-		}));
+			});
+		}
 
 		// Update "recently opened" on DLsite (fire-and-forget).
 		// Throttle: skip if we already touched this workno recently
@@ -219,8 +226,12 @@ impl DlsitePlay {
 		let mut is_purchased = false;
 
 		if needs_details || needs_chapters {
-			// Try the authenticated Play API first.
-			let resp = play::get_works(core::slice::from_ref(&manga.key)).ok();
+			// Try the authenticated Play API first when logged in.
+			let resp = if settings::is_logged_in() {
+				play::get_works(core::slice::from_ref(&manga.key)).ok()
+			} else {
+				None
+			};
 			let play_work = resp.and_then(|mut r| {
 				let series = core::mem::take(&mut r.series);
 				r.works.into_iter().next().map(|w| (w, series))
@@ -304,6 +315,9 @@ impl DlsitePlay {
 		needs_details: bool,
 		needs_chapters: bool,
 	) -> Result<()> {
+		if !settings::is_logged_in() {
+			return Ok(());
+		}
 		let title_id = manga
 			.key
 			.strip_prefix("series:")
@@ -436,6 +450,7 @@ impl ListingProvider for DlsitePlay {
 		match listing.id.as_str() {
 			"library" => {
 				if !settings::is_logged_in() {
+					settings::scrub_legacy_state_if_logged_out();
 					bail!("Not logged in. Log in from the source settings to view your library.");
 				}
 				let work_types = settings::get_work_type_setting();
@@ -472,6 +487,7 @@ impl ListingProvider for DlsitePlay {
 impl Home for DlsitePlay {
 	fn get_home(&self) -> Result<HomeLayout> {
 		if !settings::is_logged_in() {
+			settings::scrub_legacy_state_if_logged_out();
 			return Ok(HomeLayout {
 				components: Vec::from([HomeComponent {
 					title: Some(String::from("Not Logged In")),
@@ -768,7 +784,32 @@ impl WebLoginHandler for DlsitePlay {
 			bail!("Invalid login key: `{key}`");
 		}
 
-		let play_session = cookies.get("play_session");
+		// If the user just logged out in Aidoku and reopened Login before the
+		// debounced logout notification fired, scrub residual state and
+		// fingerprint any prior sessions now so WKWebsiteDataStore's lingering
+		// cookie cannot dismiss the WebView.
+		if !settings::is_logged_in() {
+			settings::scrub_legacy_state_if_logged_out();
+		}
+
+		let play_session = cookies
+			.get("play_session")
+			.map(|s| {
+				let t = s.trim();
+				t.strip_prefix('"')
+					.and_then(|v| v.strip_suffix('"'))
+					.unwrap_or(t)
+					.trim()
+			})
+			.filter(|s| !s.is_empty());
+
+		let Some(ps) = play_session else {
+			debug_print!(
+				"[dlsite-play] web login: missing play_session (count={}), keeping WebView open",
+				cookies.len()
+			);
+			return Ok(false);
+		};
 
 		// Aidoku's WebView fires cookiesDidChange continuously. The initial
 		// redirect sets an encrypted play_session (Laravel EncryptCookies
@@ -779,48 +820,62 @@ impl WebLoginHandler for DlsitePlay {
 		// Wait for the SPA's /api/authorize to replace the cookie with a
 		// plain session ID (~40 chars). Aidoku calls handle_web_login again
 		// when the cookie changes.
-		if let Some(ps) = play_session
-			&& ps.starts_with("eyJ") {
-				debug_print!(
-					"[dlsite-play] web login: play_session still encrypted ({} chars), waiting for SPA to authorize",
-					ps.len()
-				);
-				return Ok(false);
-			}
-
-		let mut keys: Vec<&str> = cookies.keys().map(|s| s.as_str()).collect();
-		keys.sort();
-		let mut cookie_pairs: Vec<String> = Vec::new();
-		for name in &keys {
-			if let Some(value) = cookies.get(*name) {
-				cookie_pairs.push(format!("{}={}", name, value));
-			}
+		if ps.starts_with("eyJ") {
+			debug_print!(
+				"[dlsite-play] web login: play_session still encrypted ({} chars), waiting for SPA to authorize",
+				ps.len()
+			);
+			return Ok(false);
 		}
 
-		let has_session = play_session.is_some();
+		// Aidoku logout does not clear WKWebsiteDataStore cookies, so reopening
+		// WebView login can immediately fire with the previous expired or
+		// logged-out play_session before /login rotates it. Reject unchanged
+		// stale sessions so the user can actually re-login.
+		if settings::is_rejected_play_session(ps) {
+			debug_print!(
+				"[dlsite-play] web login: rejecting unchanged stale/expired play_session ({} chars), waiting for fresh session",
+				ps.len()
+			);
+			return Ok(false);
+		}
+
 		debug_print!(
-			"[dlsite-play] web login summary count={} has_play_session={} session_len={}",
+			"[dlsite-play] web login accepted count={} session_len={}",
 			cookies.len(),
-			has_session,
-			play_session.map(|s| s.len()).unwrap_or(0),
+			ps.len(),
 		);
 
-		settings::set_logged_in(has_session);
-
-		if has_session {
-			let cookie_header = cookie_pairs.join("; ");
-			settings::set_web_cookies(&cookie_header);
-			debug_print!(
-				"[dlsite-play] web login stored Cookie header ({} chars)",
-				cookie_header.len()
-			);
-			settings::clear_cached_worknos();
-			settings::clear_cached_page();
+		// Aidoku injects cookies from HTTPCookieStorage.shared; do not persist
+		// raw bearer session cookies in UserDefaults. Store only SHA-256
+		// fingerprints of play_session (both current and WebView-origin) plus
+		// the sanitized XSRF-TOKEN header value.
+		settings::clear_rejected_play_sessions();
+		settings::clear_web_cookies();
+		settings::set_current_play_session(ps);
+		settings::set_webview_play_session(ps);
+		if let Some(raw_xsrf) = cookies
+			.iter()
+			.find(|(k, _)| k.eq_ignore_ascii_case("XSRF-TOKEN"))
+			.map(|(_, v)| {
+				let t = v.trim();
+				t.strip_prefix('"')
+					.and_then(|s| s.strip_suffix('"'))
+					.unwrap_or(t)
+					.trim()
+			})
+			.filter(|v| !v.is_empty())
+		{
+			let decoded = play::percent_decode_cookie_value(raw_xsrf);
+			settings::set_xsrf_token(&decoded);
 		} else {
-			settings::clear_web_cookies();
+			settings::clear_xsrf_token();
 		}
+		settings::set_logged_in(true);
+		settings::clear_cached_worknos();
+		settings::clear_cached_page();
 
-		Ok(has_session)
+		Ok(true)
 	}
 }
 
@@ -828,8 +883,10 @@ impl NotificationHandler for DlsitePlay {
 	fn handle_notification(&self, notification: String) {
 		match notification.as_str() {
 			"login" if !settings::is_logged_in() => {
-				settings::clear_cached_worknos();
-				settings::clear_cached_page();
+				debug_print!(
+					"[dlsite-play] logout notification received; clearing auth state and caches"
+				);
+				settings::handle_logout();
 			}
 			"fetch_languages" => {
 				fetch_all_languages();
@@ -840,7 +897,11 @@ impl NotificationHandler for DlsitePlay {
 }
 
 impl ImageRequestProvider for DlsitePlay {
-	fn get_image_request(&self, url: String, _context: Option<PageContext>) -> Result<Request> {
+	fn get_image_request(&self, url: String, context: Option<PageContext>) -> Result<Request> {
+		if !settings::is_logged_in() && (context.is_some() || play::is_play_protected_url(&url)) {
+			settings::scrub_legacy_state_if_logged_out();
+			bail!("Not logged in. Log in from the source settings to access DLsite Play.");
+		}
 		play::play_image_get(&url)
 	}
 }
@@ -854,6 +915,11 @@ impl PageImageProcessor for DlsitePlay {
 		let Some(ctx) = context else {
 			return Ok(response.image);
 		};
+
+		if !settings::is_logged_in() && ctx.contains_key("optimized_name") {
+			settings::scrub_legacy_state_if_logged_out();
+			bail!("Not logged in. Log in from the source settings to access DLsite Play.");
+		}
 
 		let is_crypt = ctx
 			.get("crypt")
@@ -1473,6 +1539,7 @@ fn get_or_fetch_worknos(page: i32) -> Result<(Vec<String>, BTreeMap<String, Stri
 		settings::is_logged_in()
 	);
 	if !settings::is_logged_in() {
+		settings::scrub_legacy_state_if_logged_out();
 		debug_print!("[dlsite-play] get_or_fetch_worknos skip: not logged in (Account → Login)");
 		return Ok((Vec::new(), BTreeMap::new()));
 	}
@@ -1583,6 +1650,10 @@ fn lang_english_name(code: &str) -> &'static str {
 /// Batch-fetch language editions for all works in the library.
 /// Respects rate limits and skips already-cached works.
 fn fetch_all_languages() {
+	if !settings::is_logged_in() {
+		settings::scrub_legacy_state_if_logged_out();
+		return;
+	}
 	let worknos = settings::get_cached_worknos();
 	if worknos.is_empty() {
 		return;
@@ -2443,6 +2514,406 @@ mod tests {
 			&[],
 			None
 		));
+	}
+
+	// -- auth, re-login stale-session rejection, and logout cleanup tests --
+
+	fn reset_test_auth_state() {
+		settings::clear_auth_state();
+		settings::clear_rejected_play_sessions();
+	}
+
+	fn make_cookies(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+		let mut map = HashMap::new();
+		for (k, v) in pairs {
+			map.insert((*k).into(), (*v).into());
+		}
+		map
+	}
+
+	#[aidoku_test]
+	fn web_login_rejects_encrypted_empty_and_missing_play_session() {
+		reset_test_auth_state();
+		let source = DlsitePlay::new();
+
+		assert_eq!(
+			source
+				.handle_web_login("login".into(), make_cookies(&[("XSRF-TOKEN", "tok1")]))
+				.unwrap(),
+			false
+		);
+		assert_eq!(
+			source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[("play_session", "   "), ("XSRF-TOKEN", "tok1")])
+				)
+				.unwrap(),
+			false
+		);
+		assert_eq!(
+			source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[("play_session", "eyJpdiI6IjEyMyJ9"), ("XSRF-TOKEN", "tok1")])
+				)
+				.unwrap(),
+			false
+		);
+		assert!(!settings::is_logged_in());
+	}
+
+	#[aidoku_test]
+	fn web_login_rejects_expired_play_session_and_accepts_fresh_session() {
+		reset_test_auth_state();
+		let source = DlsitePlay::new();
+
+		// Complete initial login with session S1.
+		let accepted = source
+			.handle_web_login(
+				"login".into(),
+				make_cookies(&[
+					("play_session", "expiredSessionToken0001"),
+					("XSRF-TOKEN", "tokenOne%3D"),
+				]),
+			)
+			.unwrap();
+		assert!(accepted);
+		assert!(settings::is_logged_in());
+		assert_eq!(settings::get_xsrf_token(), Some("tokenOne=".into()));
+		// Raw bearer session cookie must never be stored in plaintext.
+		assert_eq!(settings::get_web_cookies(), None);
+		let stored_fp = settings::get_current_play_session().unwrap();
+		assert!(stored_fp.starts_with("sha256:"));
+		assert_ne!(stored_fp, "expiredSessionToken0001");
+
+		// Simulate unrecoverable 401 expiry.
+		settings::handle_logout();
+		assert!(!settings::is_logged_in());
+		assert!(settings::is_rejected_play_session("expiredSessionToken0001"));
+		assert!(
+			settings::get_rejected_play_sessions()
+				.iter()
+				.all(|s| s.starts_with("sha256:") && !s.contains("expiredSessionToken0001"))
+		);
+
+		// Reopening WebView fires immediately with old WKWebsiteDataStore cookie -> must reject.
+		let stale_retry = source
+			.handle_web_login(
+				"login".into(),
+				make_cookies(&[
+					("play_session", "expiredSessionToken0001"),
+					("XSRF-TOKEN", "tokenOne%3D"),
+				]),
+			)
+			.unwrap();
+		assert!(!stale_retry);
+		assert!(!settings::is_logged_in());
+
+		// After /login + /api/authorize rotates to a fresh session S2 -> must accept.
+		let fresh_login = source
+			.handle_web_login(
+				"login".into(),
+				make_cookies(&[
+					("play_session", "freshSessionToken0002"),
+					("XSRF-TOKEN", "tokenTwo%2Bval%3D"),
+				]),
+			)
+			.unwrap();
+		assert!(fresh_login);
+		assert!(settings::is_logged_in());
+		assert_eq!(settings::get_xsrf_token(), Some("tokenTwo+val=".into()));
+		assert_eq!(
+			settings::get_current_play_session(),
+			Some(settings::play_session_fingerprint("freshSessionToken0002"))
+		);
+		assert!(!settings::is_rejected_play_session("expiredSessionToken0001"));
+	}
+
+	#[aidoku_test]
+	fn web_login_rejects_previous_session_immediately_after_aidoku_logout_before_notification() {
+		use aidoku::imports::defaults::{DefaultValue, defaults_set};
+
+		reset_test_auth_state();
+		let source = DlsitePlay::new();
+
+		assert!(
+			source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[
+						("play_session", "priorSession999"),
+						("XSRF-TOKEN", "xsrfOld"),
+					]),
+				)
+				.unwrap()
+		);
+		assert!(settings::is_logged_in());
+
+		// Simulate Aidoku deleting its `"login"` key on logout, before the
+		// 500ms debounced notification fires.
+		defaults_set("login", DefaultValue::String(String::new()));
+		defaults_set("login", DefaultValue::Null);
+		assert!(!settings::is_logged_in());
+
+		// Immediate WebView reopen with lingering old cookie must be rejected.
+		assert!(
+			!source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[
+						("play_session", "priorSession999"),
+						("XSRF-TOKEN", "xsrfOld"),
+					]),
+				)
+				.unwrap()
+		);
+		assert!(!settings::is_logged_in());
+
+		// New session is accepted.
+		assert!(
+			source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[
+						("play_session", "newSession1000"),
+						("XSRF-TOKEN", "xsrfNew"),
+					]),
+				)
+				.unwrap()
+		);
+		assert!(settings::is_logged_in());
+		assert_eq!(settings::get_xsrf_token(), Some("xsrfNew".into()));
+	}
+
+	#[aidoku_test]
+	fn logout_notification_clears_auth_cookies_and_caches() {
+		use aidoku::imports::defaults::{DefaultValue, defaults_get, defaults_set};
+
+		reset_test_auth_state();
+		let source = DlsitePlay::new();
+
+		assert!(
+			source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[
+						("play_session", "activeSession123"),
+						("XSRF-TOKEN", "xsrfActive%3D"),
+					]),
+				)
+				.unwrap()
+		);
+
+		let mut dates = BTreeMap::new();
+		dates.insert("RJ001".into(), "2026-01-01 00:00:00".into());
+		settings::set_cached_worknos(&["RJ001".into(), "RJ002".into()]);
+		settings::set_cached_sales_dates(&dates);
+		settings::set_sales_fetched_at(1_700_000_000);
+		settings::set_cached_series_map("SRI001", &["RJ001".into()]);
+		settings::set_cached_series_title_ids(&["SRI001".into()]);
+		settings::set_last_viewed_workno("RJ001");
+
+		// Notification while still logged in must NOT clear auth/caches.
+		source.handle_notification("login".into());
+		assert!(settings::is_logged_in());
+		assert_eq!(settings::get_cached_worknos().len(), 2);
+		assert_eq!(settings::get_xsrf_token(), Some("xsrfActive=".into()));
+
+		// Simulate Aidoku SettingView logout: remove `"login"` then fire `"login"` notification.
+		defaults_set("login", DefaultValue::String(String::new()));
+		defaults_set("login", DefaultValue::Null);
+		assert!(!settings::is_logged_in());
+
+		source.handle_notification("login".into());
+
+		assert!(!settings::is_logged_in());
+		assert_eq!(defaults_get::<bool>("logged_in"), Some(false));
+		assert_eq!(settings::get_web_cookies(), None);
+		assert_eq!(settings::get_xsrf_token(), None);
+		assert_eq!(settings::get_current_play_session(), None);
+		assert_eq!(settings::get_last_viewed_workno(), None);
+		assert!(settings::get_cached_worknos().is_empty());
+		assert!(settings::get_cached_sales_dates().is_empty());
+		assert_eq!(settings::get_sales_fetched_at(), None);
+		assert!(settings::get_cached_series_map("SRI001").is_empty());
+		assert!(settings::is_rejected_play_session("activeSession123"));
+	}
+
+	#[aidoku_test]
+	fn authenticated_entry_points_fail_closed_when_logged_out() {
+		reset_test_auth_state();
+		let source = DlsitePlay::new();
+		let manga = Manga {
+			key: "RJ123456".into(),
+			title: "Test".into(),
+			..Default::default()
+		};
+		let chapter = Chapter {
+			key: "img:root".into(),
+			..Default::default()
+		};
+
+		assert!(source.get_page_list(manga, chapter).is_err());
+		assert!(play::get_sales().is_err());
+		assert!(play::download_token("RJ123456").is_err());
+		assert!(play::post_view_history("RJ123456").is_err());
+
+		// Purchased page image requests (with context or on Play CDN) must fail closed when logged out,
+		// while public cover images on img.dlsite.jp remain allowed.
+		let mut page_ctx = PageContext::new();
+		page_ctx.insert("optimized_name".into(), "page001.webp".into());
+		assert!(
+			source
+				.get_image_request(
+					"https://play.dl.dlsite.com/dl/optimized/page001.webp".into(),
+					Some(page_ctx.clone())
+				)
+				.is_err()
+		);
+		assert!(
+			source
+				.get_image_request(
+					"https://play.dl.dlsite.com/dl/optimized/page001.webp".into(),
+					None
+				)
+				.is_err()
+		);
+		assert!(
+			source
+				.get_image_request(
+					"https://img.dlsite.jp/modpub/images2/work/doujin/RJ123000/RJ123456_img_main.jpg"
+						.into(),
+					None
+				)
+				.is_ok()
+		);
+
+		// Non-crypt purchased page processing must also fail closed when logged out.
+		const PNG_1X1: &[u8] = &[
+			0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+			0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+			0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+			0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+			0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+		];
+		let resp = ImageResponse {
+			code: 200,
+			headers: HashMap::new(),
+			request: aidoku::ImageRequest {
+				url: Some("https://play.dl.dlsite.com/dl/optimized/page001.webp".into()),
+				headers: HashMap::new(),
+			},
+			image: ImageRef::new(PNG_1X1),
+		};
+		assert!(source.process_page_image(resp, Some(page_ctx)).is_err());
+	}
+
+	#[aidoku_test]
+	fn logged_out_entry_scrubs_legacy_v4_web_cookies() {
+		reset_test_auth_state();
+		let source = DlsitePlay::new();
+		dlsite_common::settings::set_web_cookies(
+			"XSRF-TOKEN=oldTok; play_session=legacyLoggedOutSession",
+		);
+		settings::set_cached_worknos(&["RJ999".into()]);
+
+		let layout = source.get_home().unwrap();
+		assert_eq!(layout.components.len(), 1);
+		assert_eq!(settings::get_web_cookies(), None);
+		assert!(settings::get_cached_worknos().is_empty());
+		assert!(settings::is_rejected_play_session("legacyLoggedOutSession"));
+	}
+
+	#[aidoku_test]
+	fn web_login_still_rejects_original_webview_session_after_set_cookie_rotation() {
+		reset_test_auth_state();
+		let source = DlsitePlay::new();
+
+		// Initial WebView login captures S1 (stored in WKWebsiteDataStore).
+		assert!(
+			source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[
+						("play_session", "webviewSessionS1"),
+						("XSRF-TOKEN", "xsrf1"),
+					]),
+				)
+				.unwrap()
+		);
+
+		// Simulate URLSession Set-Cookie rotating current_play_session to S2
+		// while WKWebsiteDataStore still holds S1.
+		settings::set_current_play_session("rotatedSessionS2");
+
+		// Unrecoverable 401 / logout must reject BOTH S1 and S2.
+		settings::handle_logout();
+		assert!(settings::is_rejected_play_session("webviewSessionS1"));
+		assert!(settings::is_rejected_play_session("rotatedSessionS2"));
+		assert_eq!(settings::get_webview_play_session(), None);
+
+		// Reopening WebView with lingering S1 from WKWebsiteDataStore must fail.
+		assert!(
+			!source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[
+						("play_session", "webviewSessionS1"),
+						("XSRF-TOKEN", "xsrf1"),
+					]),
+				)
+				.unwrap()
+		);
+		// Fresh S3 is accepted.
+		assert!(
+			source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[
+						("play_session", "freshSessionS3"),
+						("XSRF-TOKEN", "xsrf3"),
+					]),
+				)
+				.unwrap()
+		);
+		assert!(settings::is_logged_in());
+	}
+
+	#[aidoku_test]
+	fn logged_out_scrub_wipes_v5_residual_state_and_blocks_fetch_languages() {
+		use aidoku::imports::defaults::{DefaultValue, defaults_set};
+
+		reset_test_auth_state();
+		let source = DlsitePlay::new();
+
+		assert!(
+			source
+				.handle_web_login(
+					"login".into(),
+					make_cookies(&[
+						("play_session", "v5SessionA"),
+						("XSRF-TOKEN", "v5Xsrf"),
+					]),
+				)
+				.unwrap()
+		);
+		settings::set_cached_worknos(&["RJ111".into()]);
+		settings::set_last_viewed_workno("RJ111");
+
+		// Simulate Aidoku logout without the debounced notification ever firing.
+		defaults_set("login", DefaultValue::String(String::new()));
+		defaults_set("login", DefaultValue::Null);
+		assert!(!settings::is_logged_in());
+
+		// Triggering fetch_languages while logged out must NOT fetch and must scrub residual state.
+		source.handle_notification("fetch_languages".into());
+		assert_eq!(settings::get_xsrf_token(), None);
+		assert_eq!(settings::get_current_play_session(), None);
+		assert_eq!(settings::get_webview_play_session(), None);
+		assert_eq!(settings::get_last_viewed_workno(), None);
+		assert!(settings::get_cached_worknos().is_empty());
+		assert!(settings::is_rejected_play_session("v5SessionA"));
 	}
 
 	// -- test helpers --
